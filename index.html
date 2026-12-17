@@ -1,0 +1,570 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>
+      Sentinel Leak Investigator — Threat Correlation &amp; Case Reporting
+    </title>
+    <link rel="stylesheet" href="/static/styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <!-- Mobile Header -->
+      <header class="mobile-topbar">
+        <button
+          id="menuToggleBtn"
+          class="icon-btn"
+          aria-label="Toggle navigation"
+        >
+          ☰
+        </button>
+        <div class="brand-inline">
+          <span class="brand-dot"></span>
+          <span>Sentinel Leak Investigator</span>
+        </div>
+        <button id="mobileDemoBtn" class="btn btn-sm btn-primary">
+          Load Demo
+        </button>
+      </header>
+
+      <!-- Sidebar Navigation -->
+      <aside id="sidebar" class="sidebar">
+        <div class="sidebar-header">
+          <div class="brand">
+            <div class="brand-mark">SL</div>
+            <div>
+              <h1>Sentinel Leak</h1>
+              <p>SOC Investigation Suite</p>
+            </div>
+          </div>
+          <button
+            id="closeSidebarBtn"
+            class="icon-btn mobile-only"
+            aria-label="Close navigation"
+          >
+            ✕
+          </button>
+        </div>
+
+        <nav class="nav-menu">
+          <button class="nav-item active" data-view="overview">
+            <span class="nav-icon">◈</span>
+            <span>Overview &amp; KPIs</span>
+          </button>
+          <button class="nav-item" data-view="ingest">
+            <span class="nav-icon">⇪</span>
+            <span>1. Log Ingestion &amp; SHA-256</span>
+          </button>
+          <button class="nav-item" data-view="cases">
+            <span class="nav-icon">⛓</span>
+            <span>3. Suspect Timeline &amp; Cases</span>
+          </button>
+          <button class="nav-item" data-view="explorer">
+            <span class="nav-icon">⌕</span>
+            <span>4. Evidence Explorer</span>
+          </button>
+        </nav>
+
+        <div class="sidebar-actions">
+          <button id="loadSampleBtn" class="btn btn-primary btn-block">
+            Load Demo Incident Logs
+          </button>
+          <button id="verifyIntegrityBtn" class="btn btn-outline btn-block">
+            Verify SHA-256 Chain
+          </button>
+          <button id="resetDbBtn" class="btn btn-danger-ghost btn-block">
+            Reset Investigation
+          </button>
+        </div>
+
+        <div class="sidebar-footer">
+          <div class="worker-pill" id="workerStatusPill">
+            <span class="pulse-dot"></span>
+            <span id="workerStatusText">Workers Idle</span>
+          </div>
+          <p class="footer-note">
+            Unified Schema • Rules + ML + NLP • Chain-of-Custody
+          </p>
+        </div>
+      </aside>
+
+      <!-- Main Content -->
+      <main class="main-content">
+        <!-- Pipeline Flow Ribbon -->
+        <section
+          class="pipeline-ribbon"
+          aria-label="Investigation Pipeline Status"
+        >
+          <div class="pipeline-step" data-stage="ingest">
+            <span class="step-num">1</span>
+            <div>
+              <strong>Ingestion &amp; Integrity</strong>
+              <small id="pipeIngestStat">0 files hashed</small>
+            </div>
+          </div>
+          <span class="pipe-arrow">→</span>
+          <div class="pipeline-step" data-stage="detect">
+            <span class="step-num">2</span>
+            <div>
+              <strong>Async Detection</strong>
+              <small id="pipeDetectStat">Rules • ML • NLP</small>
+            </div>
+          </div>
+          <span class="pipe-arrow">→</span>
+          <div class="pipeline-step" data-stage="correlate">
+            <span class="step-num">3</span>
+            <div>
+              <strong>Correlation Builder</strong>
+              <small id="pipeCorrelateStat">0 attack chains</small>
+            </div>
+          </div>
+          <span class="pipe-arrow">→</span>
+          <div class="pipeline-step" data-stage="report">
+            <span class="step-num">4</span>
+            <div>
+              <strong>Case Reporting</strong>
+              <small id="pipeReportStat">JSON • MD • PDF</small>
+            </div>
+          </div>
+        </section>
+
+        <div id="toastBanner" class="toast hidden" role="status"></div>
+
+        <!-- VIEW 1: OVERVIEW & KPIS -->
+        <section id="view-overview" class="view-panel active">
+          <div class="section-header">
+            <div>
+              <h2>Executive Investigation Overview</h2>
+              <p class="muted">
+                Real-time posture across Emails, Auth/VPN, Network/Proxy, and
+                File Activity logs.
+              </p>
+            </div>
+            <div class="header-actions">
+              <button class="btn btn-outline" data-jump="ingest">
+                + Upload Logs
+              </button>
+              <button class="btn btn-primary" data-jump="cases">
+                Open Suspect Timelines
+              </button>
+            </div>
+          </div>
+
+          <!-- 4 Required KPI Cards -->
+          <div class="kpi-grid">
+            <article class="kpi-card kpi-alert" data-kpi-action="flagged">
+              <div class="kpi-label">Active Alerts</div>
+              <div class="kpi-value" id="kpiActiveAlerts">0</div>
+              <div class="kpi-sub" id="kpiTotalEventsSub">
+                0 total normalized events
+              </div>
+            </article>
+            <article class="kpi-card kpi-risk" data-kpi-action="cases">
+              <div class="kpi-label">High-Risk Users</div>
+              <div class="kpi-value" id="kpiHighRiskUsers">0</div>
+              <div class="kpi-sub" id="kpiCasesSub">
+                0 correlated leak cases
+              </div>
+            </article>
+            <article class="kpi-card kpi-email" data-kpi-action="email">
+              <div class="kpi-label">Flagged Emails</div>
+              <div class="kpi-value" id="kpiFlaggedEmails">0</div>
+              <div class="kpi-sub">Phishing &amp; external forwards</div>
+            </article>
+            <article class="kpi-card kpi-files" data-kpi-action="file_activity">
+              <div class="kpi-label">Leaked / At-Risk Sales Files</div>
+              <div class="kpi-value" id="kpiLeakedFiles">0</div>
+              <div class="kpi-sub" id="kpiIntegritySub">
+                0/0 evidence files verified
+              </div>
+            </article>
+          </div>
+
+          <div class="grid-two">
+            <!-- 4 Focus Areas Coverage -->
+            <div class="card">
+              <div class="card-header">
+                <h3>4 Focus Areas Coverage</h3>
+                <span class="badge badge-info">Unified Event Schema</span>
+              </div>
+              <div id="sourceBreakdownContainer" class="bars-container"></div>
+            </div>
+
+            <!-- Severity Distribution -->
+            <div class="card">
+              <div class="card-header">
+                <h3>Detection Severity Breakdown</h3>
+                <span class="badge badge-purple">Rule + ML + NLP</span>
+              </div>
+              <div
+                id="severityDistributionContainer"
+                class="bars-container"
+              ></div>
+            </div>
+          </div>
+
+          <div class="grid-two">
+            <!-- Top Suspects Table -->
+            <div class="card">
+              <div class="card-header">
+                <h3>Top Risk Entities (Employees)</h3>
+                <button class="btn btn-sm btn-outline" data-jump="cases">
+                  View Chains →
+                </button>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Employee</th>
+                      <th>Flagged / Total</th>
+                      <th>Peak Risk</th>
+                      <th>Transferred</th>
+                    </tr>
+                  </thead>
+                  <tbody id="topSuspectsBody"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <!-- Priority Cases Summary -->
+            <div class="card">
+              <div class="card-header">
+                <h3>Correlated Attack / Leak Chains</h3>
+                <button class="btn btn-sm btn-outline" data-jump="cases">
+                  Inspect All →
+                </button>
+              </div>
+              <div id="overviewCasesList" class="stack-list"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 2: INGESTION & INTEGRITY -->
+        <section id="view-ingest" class="view-panel">
+          <div class="section-header">
+            <div>
+              <h2>1. Log Ingestion &amp; Tamper-Evident Evidence Integrity</h2>
+              <p class="muted">
+                Upload CSV, JSON, JSONL, or syslog files. Each file is SHA-256
+                hashed, hash-chained, and normalized into the Unified Event
+                Schema.
+              </p>
+            </div>
+          </div>
+
+          <div class="grid-two">
+            <div class="card">
+              <div class="card-header">
+                <h3>Upload / Connect Log Sources</h3>
+              </div>
+              <form id="uploadForm" class="upload-form">
+                <label class="field-label" for="sourceTypeSelect"
+                  >Log Focus Area</label
+                >
+                <select id="sourceTypeSelect" class="input-control">
+                  <option value="">
+                    Auto-detect from filename &amp; schema (Recommended)
+                  </option>
+                  <option value="email">Emails (SMTP / Mail Gateway)</option>
+                  <option value="auth_vpn">
+                    Auth / VPN Logs (SSO / Gateway)
+                  </option>
+                  <option value="network_proxy">Network / Proxy Flows</option>
+                  <option value="file_activity">
+                    File / Internal Activity Logs (DLP / SharePoint)
+                  </option>
+                </select>
+
+                <div id="dropZone" class="drop-zone" tabindex="0">
+                  <div class="drop-icon">⇪</div>
+                  <p>
+                    <strong>Drag &amp; drop log files here</strong> or click to
+                    browse
+                  </p>
+                  <small
+                    >Supports .csv, .json, .jsonl, .log, .txt (multi-file upload
+                    supported)</small
+                  >
+                  <input id="fileInput" type="file" multiple hidden />
+                </div>
+
+                <div id="selectedFilesList" class="selected-files"></div>
+
+                <div class="form-row">
+                  <button type="submit" class="btn btn-primary">
+                    Ingest &amp; Run Async Detection
+                  </button>
+                  <button
+                    type="button"
+                    id="ingestSampleInlineBtn"
+                    class="btn btn-outline"
+                  >
+                    Load 4-Source Demo Logs
+                  </button>
+                </div>
+              </form>
+
+              <div class="template-links">
+                <span>Download templates:</span>
+                <a href="/api/sample-templates/auth_vpn" class="chip-link"
+                  >Auth/VPN CSV</a
+                >
+                <a href="/api/sample-templates/file_activity" class="chip-link"
+                  >File Activity JSONL</a
+                >
+                <a href="/api/sample-templates/email" class="chip-link"
+                  >Emails JSON</a
+                >
+                <a href="/api/sample-templates/network_proxy" class="chip-link"
+                  >Proxy Flows CSV</a
+                >
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h3>Integrity Verification &amp; Audit Chain</h3>
+                <button
+                  id="verifyChainInlineBtn"
+                  class="btn btn-sm btn-primary"
+                >
+                  Verify Now
+                </button>
+              </div>
+              <div id="verificationSummaryBox" class="verify-box">
+                Click <strong>Verify Now</strong> to recompute SHA-256 digests
+                on stored evidence blobs and validate the cryptographic audit
+                chain.
+              </div>
+              <h4 class="sub-heading">Recent Audit Trail Entries</h4>
+              <div id="auditTrailList" class="audit-list"></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3>Evidence Chain-of-Custody Registry</h3>
+              <span class="badge badge-info" id="evidenceCountBadge"
+                >0 files</span
+              >
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Evidence ID</th>
+                    <th>Filename</th>
+                    <th>Focus Area</th>
+                    <th>Format</th>
+                    <th>Records</th>
+                    <th>SHA-256 Digest</th>
+                    <th>Integrity</th>
+                  </tr>
+                </thead>
+                <tbody id="evidenceTableBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 3: CORRELATION & SUSPECT TIMELINE -->
+        <section id="view-cases" class="view-panel">
+          <div class="section-header">
+            <div>
+              <h2>3. Correlated Cases &amp; Interactive Suspect Timeline</h2>
+              <p class="muted">
+                Flagged events grouped by Employee, IP, Device, and Confidential
+                Sales Asset into chronological attack/leak chains.
+              </p>
+            </div>
+            <div class="header-actions" id="caseExportBar">
+              <button id="previewReportBtn" class="btn btn-outline" disabled>
+                Preview Report
+              </button>
+              <button id="exportJsonBtn" class="btn btn-outline" disabled>
+                Export JSON
+              </button>
+              <button id="exportMdBtn" class="btn btn-outline" disabled>
+                Export Markdown
+              </button>
+              <button id="exportPdfBtn" class="btn btn-primary" disabled>
+                Export PDF
+              </button>
+            </div>
+          </div>
+
+          <div class="cases-layout">
+            <!-- Case List -->
+            <div class="card cases-sidebar">
+              <div class="card-header">
+                <h3>Suspect Cases</h3>
+                <span class="badge badge-info" id="caseCountBadge">0</span>
+              </div>
+              <div id="caseSelectorList" class="case-selector-list"></div>
+            </div>
+
+            <!-- Active Case Timeline & Chain -->
+            <div class="case-detail-col">
+              <div id="caseDetailEmpty" class="card empty-state">
+                <p>
+                  No correlated cases yet. Upload logs or click
+                  <strong>Load Demo Incident Logs</strong> to generate
+                  attack/leak chains.
+                </p>
+              </div>
+
+              <div id="caseDetailContent" class="hidden">
+                <div class="card case-hero">
+                  <div class="case-hero-top">
+                    <div>
+                      <span class="badge" id="activeCaseSeverity"
+                        >CRITICAL</span
+                      >
+                      <span class="mono muted" id="activeCaseId">CASE-001</span>
+                      <h3 id="activeCaseTitle">—</h3>
+                    </div>
+                    <div class="risk-gauge">
+                      <span class="risk-number" id="activeCaseRisk">0</span>
+                      <small>RISK / 100</small>
+                    </div>
+                  </div>
+                  <p id="activeCaseSummary" class="muted"></p>
+                  <div class="entity-pills" id="activeCaseEntities"></div>
+                </div>
+
+                <!-- 4-Stage Chronological Attack Chain -->
+                <div class="card">
+                  <div class="card-header">
+                    <h3>Chronological Attack / Leak Chain (4 Focus Areas)</h3>
+                    <span class="muted" id="activeCaseWindow"></span>
+                  </div>
+                  <div id="attackChainFlow" class="chain-flow"></div>
+                </div>
+
+                <!-- Interactive Timeline -->
+                <div class="card">
+                  <div class="card-header">
+                    <h3>Interactive Suspect Timeline</h3>
+                    <label class="toggle-inline">
+                      <input type="checkbox" id="timelineFlaggedOnly" />
+                      <span>Flagged events only</span>
+                    </label>
+                  </div>
+                  <div id="suspectTimeline" class="timeline-list"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 4: EVIDENCE EXPLORER -->
+        <section id="view-explorer" class="view-panel">
+          <div class="section-header">
+            <div>
+              <h2>4. Unified Evidence Explorer</h2>
+              <p class="muted">
+                Inspect normalized events, Rule/ML/NLP detection scores, and raw
+                source payloads across all uploaded logs.
+              </p>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="filter-bar">
+              <input
+                id="explorerSearch"
+                type="search"
+                class="input-control"
+                placeholder="Search employee, IP, device, sales file, subject, domain..."
+              />
+              <select id="explorerSource" class="input-control">
+                <option value="all">All 4 Focus Areas</option>
+                <option value="auth_vpn">Auth / VPN Logs</option>
+                <option value="file_activity">File / Internal Activity</option>
+                <option value="email">Emails</option>
+                <option value="network_proxy">Network / Proxy Flows</option>
+              </select>
+              <select id="explorerSeverity" class="input-control">
+                <option value="all">All Severities</option>
+                <option value="CRITICAL">CRITICAL</option>
+                <option value="HIGH">HIGH</option>
+                <option value="MEDIUM">MEDIUM</option>
+                <option value="LOW">LOW</option>
+                <option value="INFO">INFO</option>
+              </select>
+              <label class="toggle-inline">
+                <input type="checkbox" id="explorerFlaggedOnly" />
+                <span>Flagged only</span>
+              </label>
+            </div>
+
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Timestamp</th>
+                    <th>Source</th>
+                    <th>Employee</th>
+                    <th>Action &amp; Target</th>
+                    <th>Rule</th>
+                    <th>ML</th>
+                    <th>NLP</th>
+                    <th>Score</th>
+                    <th>Severity</th>
+                  </tr>
+                </thead>
+                <tbody id="explorerTableBody"></tbody>
+              </table>
+            </div>
+            <div class="table-footer">
+              <span id="explorerCountInfo" class="muted">0 events</span>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <!-- Event Detail Modal / Drawer -->
+    <div id="eventModal" class="modal hidden" role="dialog" aria-modal="true">
+      <div class="modal-backdrop" id="eventModalBackdrop"></div>
+      <div class="modal-card">
+        <div class="modal-header">
+          <div>
+            <span class="badge" id="modalSeverity">HIGH</span>
+            <h3 id="modalTitle">Event Evidence Detail</h3>
+          </div>
+          <button
+            id="closeEventModal"
+            class="icon-btn"
+            aria-label="Close modal"
+          >
+            ✕
+          </button>
+        </div>
+        <div id="modalBody" class="modal-body"></div>
+      </div>
+    </div>
+
+    <!-- Report Preview Modal -->
+    <div id="reportModal" class="modal hidden" role="dialog" aria-modal="true">
+      <div class="modal-backdrop" id="reportModalBackdrop"></div>
+      <div class="modal-card modal-wide">
+        <div class="modal-header">
+          <h3 id="reportModalTitle">Case Report Preview (Markdown)</h3>
+          <button
+            id="closeReportModal"
+            class="icon-btn"
+            aria-label="Close report preview"
+          >
+            ✕
+          </button>
+        </div>
+        <pre id="reportPreviewContent" class="code-pre"></pre>
+      </div>
+    </div>
+
+    <script src="/static/app.js"></script>
+  </body>
+</html>

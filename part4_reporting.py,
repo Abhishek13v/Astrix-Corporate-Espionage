@@ -1,0 +1,418 @@
+"""Part 4: Case Reporting, KPI Aggregation & Export Engine.
+
+Provides dashboard KPIs, Evidence Explorer queries, and Case Report exports
+in JSON, Markdown, and pure-Python multi-page PDF formats.
+"""
+
+from __future__ import annotations
+
+import json
+import textwrap
+from pathlib import Path
+from typing import Any
+
+from .db import DEFAULT_DB_PATH, db_session, row_to_dict
+from .part1_ingestion import SOURCE_LABELS, SOURCE_TYPES, utc_now_iso
+from .part2_detection import get_latest_job
+from .part3_correlation import get_case_detail, list_cases
+
+
+def get_dashboard_overview(db_path: Path | str = DEFAULT_DB_PATH) -> dict[str, Any]:
+    """Compute Overview KPIs and breakdowns across all 4 log focus areas."""
+    with db_session(db_path) as conn:
+        total_events = conn.execute("SELECT COUNT(*) FROM normalized_events").fetchone()[0]
+        active_alerts = conn.execute("SELECT COUNT(*) FROM normalized_events WHERE is_flagged = 1").fetchone()[0]
+        flagged_emails = conn.execute(
+            "SELECT COUNT(*) FROM normalized_events WHERE is_flagged = 1 AND source_type = 'email'"
+        ).fetchone()[0]
+        high_risk_users_rows = conn.execute(
+            """
+            SELECT DISTINCT employee FROM normalized_events
+            WHERE is_flagged = 1 AND composite_score >= 0.60 AND employee != 'unknown_user'
+            """
+        ).fetchall()
+        leaked_files_rows = conn.execute(
+            """
+            SELECT DISTINCT asset_name FROM normalized_events
+            WHERE is_flagged = 1
+              AND asset_name != ''
+              AND (asset_classification = 'CONFIDENTIAL_SALES' OR source_type IN ('file_activity', 'email', 'network_proxy'))
+            """
+        ).fetchall()
+
+        evidence_count = conn.execute("SELECT COUNT(*) FROM evidence_files").fetchone()[0]
+        verified_count = conn.execute(
+            "SELECT COUNT(*) FROM evidence_files WHERE integrity_status = 'VERIFIED'"
+        ).fetchone()[0]
+
+        source_rows = conn.execute(
+            """
+            SELECT source_type,
+                   COUNT(*) AS total,
+                   SUM(CASE WHEN is_flagged = 1 THEN 1 ELSE 0 END) AS flagged
+            FROM normalized_events
+            GROUP BY source_type
+            """
+        ).fetchall()
+        source_map = {r["source_type"]: {"total": r["total"], "flagged": r["flagged"]} for r in source_rows}
+
+        sev_rows = conn.execute(
+            "SELECT severity, COUNT(*) AS cnt FROM normalized_events GROUP BY severity"
+        ).fetchall()
+        sev_map = {r["severity"]: r["cnt"] for r in sev_rows}
+
+        suspect_rows = conn.execute(
+            """
+            SELECT employee,
+                   COUNT(*) AS total_events,
+                   SUM(CASE WHEN is_flagged = 1 THEN 1 ELSE 0 END) AS flagged_events,
+                   MAX(composite_score) AS peak_score,
+                   SUM(bytes_transferred) AS total_bytes
+            FROM normalized_events
+            WHERE employee != 'unknown_user'
+            GROUP BY employee
+            ORDER BY flagged_events DESC, peak_score DESC
+            LIMIT 8
+            """
+        ).fetchall()
+
+    cases = list_cases(db_path=db_path)
+    latest_job = get_latest_job(db_path=db_path)
+
+    source_breakdown = [
+        {
+            "source_type": st,
+            "label": SOURCE_LABELS[st],
+            "total": source_map.get(st, {}).get("total", 0),
+            "flagged": source_map.get(st, {}).get("flagged", 0),
+        }
+        for st in SOURCE_TYPES
+    ]
+
+    return {
+        "kpis": {
+            "active_alerts": active_alerts,
+            "high_risk_users": len(high_risk_users_rows),
+            "flagged_emails": flagged_emails,
+            "leaked_files": len(leaked_files_rows),
+            "total_events": total_events,
+            "evidence_files": evidence_count,
+            "verified_evidence_files": verified_count,
+            "correlated_cases": len(cases),
+        },
+        "source_breakdown": source_breakdown,
+        "severity_distribution": {
+            sev: sev_map.get(sev, 0) for sev in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO")
+        },
+        "top_suspects": [dict(r) for r in suspect_rows],
+        "cases": cases,
+        "latest_job": latest_job,
+    }
+
+
+def query_events(
+    source_type: str | None = None,
+    severity: str | None = None,
+    employee: str | None = None,
+    case_id: str | None = None,
+    flagged_only: bool = False,
+    search: str | None = None,
+    limit: int = 120,
+    offset: int = 0,
+    db_path: Path | str = DEFAULT_DB_PATH,
+) -> dict[str, Any]:
+    """Filterable Evidence Explorer query across normalized events."""
+    clauses: list[str] = []
+    params: list[Any] = []
+
+    if source_type and source_type != "all":
+        clauses.append("source_type = ?")
+        params.append(source_type)
+    if severity and severity != "all":
+        clauses.append("severity = ?")
+        params.append(severity.upper())
+    if employee:
+        clauses.append("LOWER(employee) LIKE ?")
+        params.append(f"%{employee.lower()}%")
+    if case_id:
+        clauses.append("case_id = ?")
+        params.append(case_id)
+    if flagged_only:
+        clauses.append("is_flagged = 1")
+    if search:
+        q = f"%{search.lower()}%"
+        clauses.append(
+            """(
+                LOWER(employee) LIKE ? OR LOWER(asset_name) LIKE ? OR
+                LOWER(src_ip) LIKE ? OR LOWER(device_id) LIKE ? OR
+                LOWER(external_domain) LIKE ? OR LOWER(email_subject) LIKE ? OR
+                LOWER(action) LIKE ? OR LOWER(url_or_path) LIKE ?
+            )"""
+        )
+        params.extend([q] * 8)
+
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+
+    with db_session(db_path) as conn:
+        total = conn.execute(
+            f"SELECT COUNT(*) FROM normalized_events {where_sql}",
+            params,
+        ).fetchone()[0]
+        rows = conn.execute(
+            f"""
+            SELECT * FROM normalized_events
+            {where_sql}
+            ORDER BY composite_score DESC, timestamp ASC
+            LIMIT ? OFFSET ?
+            """,
+            [*params, limit, offset],
+        ).fetchall()
+
+    return {
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "events": [row_to_dict(r) for r in rows if r is not None],
+    }
+
+
+def _collect_case_bundle(case_id: str, db_path: Path | str = DEFAULT_DB_PATH) -> dict[str, Any] | None:
+    """Gather complete case data + linked evidence SHA-256 chain of custody."""
+    case = get_case_detail(case_id, db_path=db_path)
+    if not case:
+        return None
+
+    ev_ids = sorted({ev["evidence_id"] for ev in case.get("timeline_events", []) if ev.get("evidence_id")})
+    evidence_records: list[dict[str, Any]] = []
+    if ev_ids:
+        placeholders = ",".join("?" for _ in ev_ids)
+        with db_session(db_path) as conn:
+            rows = conn.execute(
+                f"""
+                SELECT id, filename, source_type, file_format, size_bytes, sha256,
+                       audit_chain_hash, record_count, uploaded_at, integrity_status, last_verified_at
+                FROM evidence_files WHERE id IN ({placeholders})
+                ORDER BY uploaded_at ASC
+                """,
+                ev_ids,
+            ).fetchall()
+            evidence_records = [dict(r) for r in rows]
+
+    return {
+        "generated_at": utc_now_iso(),
+        "case": case,
+        "evidence_chain_of_custody": evidence_records,
+    }
+
+
+def export_case_json(case_id: str, db_path: Path | str = DEFAULT_DB_PATH) -> str | None:
+    """Render an exportable JSON Case Report."""
+    bundle = _collect_case_bundle(case_id, db_path=db_path)
+    if not bundle:
+        return None
+    return json.dumps(bundle, indent=2, ensure_ascii=False)
+
+
+def export_case_markdown(case_id: str, db_path: Path | str = DEFAULT_DB_PATH) -> str | None:
+    """Render an exportable Markdown Case Report."""
+    bundle = _collect_case_bundle(case_id, db_path=db_path)
+    if not bundle:
+        return None
+
+    case = bundle["case"]
+    entities = case.get("entities", {})
+    chain = case.get("attack_chain", [])
+    custody = bundle["evidence_chain_of_custody"]
+
+    lines = [
+        f"# Incident Case Report: {case['id']} — {case['title']}",
+        "",
+        f"- **Generated At:** {bundle['generated_at']}",
+        f"- **Primary Suspect / Employee:** `{case['primary_employee']}`",
+        f"- **Risk Score:** `{case['risk_score']} / 100` (**{case['severity']}**)",
+        f"- **Window:** `{case['first_seen']}` → `{case['last_seen']}`",
+        f"- **Focus Areas Linked:** {', '.join(SOURCE_LABELS.get(a, a) for a in case.get('focus_areas', []))}",
+        "",
+        "## Executive Summary",
+        case["summary"],
+        "",
+        "## Correlated Entities",
+        f"- **Employees:** {', '.join(entities.get('employees', [])) or 'None'}",
+        f"- **Source IPs:** {', '.join(entities.get('ips', [])) or 'None'}",
+        f"- **Devices:** {', '.join(entities.get('devices', [])) or 'None'}",
+        f"- **Confidential Sales Assets:** {', '.join(entities.get('confidential_sales_assets', [])) or 'None'}",
+        f"- **External Domains:** {', '.join(entities.get('external_domains', [])) or 'None'}",
+        "",
+        "## Evidence Integrity & SHA-256 Chain of Custody",
+        "| Evidence ID | Filename | Source | SHA-256 | Integrity |",
+        "| --- | --- | --- | --- | --- |",
+    ]
+    for ev_file in custody:
+        lines.append(
+            f"| `{ev_file['id']}` | {ev_file['filename']} | {ev_file['source_type']} | "
+            f"`{ev_file['sha256']}` | **{ev_file['integrity_status']}** |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "## Chronological Attack / Leak Chain",
+            "| Step | Timestamp | Focus Area / Stage | Action & Target | Score | Indicators |",
+            "| --- | --- | --- | --- | --- | --- |",
+        ]
+    )
+    for link in chain:
+        target = link.get("asset_name") or link.get("external_domain") or link.get("src_ip") or "-"
+        indicators = "; ".join(link.get("indicators", [])) or "-"
+        lines.append(
+            f"| #{link['step']} | `{link['timestamp']}` | {link['stage']} | "
+            f"`{link['action']}` ({target}) | `{link['composite_score']}` ({link['severity']}) | {indicators} |"
+        )
+
+    lines.extend(["", "## Detailed Flagged Events"])
+    for ev in case.get("timeline_events", []):
+        if not ev.get("is_flagged"):
+            continue
+        lines.append(
+            f"- **[{ev['timestamp']}] {ev['source_type'].upper()} | {ev['severity']} ({ev['composite_score']})** — "
+            f"`{ev['employee']}` `{ev['action']}` status=`{ev['status']}` "
+            f"asset=`{ev.get('asset_name') or '-'}` dest=`{ev.get('external_domain') or '-'}` "
+            f"(Rule={ev['rule_score']}, ML={ev['ml_score']}, NLP={ev['nlp_score']})"
+        )
+
+    return "\n".join(lines) + "\n"
+
+
+def _pdf_escape(text: str) -> str:
+    """Escape characters for PDF literal strings using Latin-1 safe ASCII fallback."""
+    ascii_text = text.encode("ascii", errors="replace").decode("ascii")
+    return ascii_text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+
+def export_case_pdf(case_id: str, db_path: Path | str = DEFAULT_DB_PATH) -> bytes | None:
+    """Generate a clean, multi-page PDF 1.4 Case Report without external dependencies."""
+    bundle = _collect_case_bundle(case_id, db_path=db_path)
+    if not bundle:
+        return None
+
+    case = bundle["case"]
+    entities = case.get("entities", {})
+    chain = case.get("attack_chain", [])
+    custody = bundle["evidence_chain_of_custody"]
+
+    # Build structured lines: (font_tag, size, text)
+    doc_lines: list[tuple[str, int, str]] = [
+        ("F2", 16, f"INCIDENT CASE REPORT: {case['id']}"),
+        ("F2", 11, case["title"]),
+        ("F1", 9, f"Generated: {bundle['generated_at']}   |   Status: {case['status']}"),
+        ("F1", 10, f"Primary Employee: {case['primary_employee']}   |   Risk Score: {case['risk_score']}/100 ({case['severity']})"),
+        ("F1", 10, f"Incident Window: {case['first_seen']} to {case['last_seen']}"),
+        ("F1", 10, f"Focus Areas Linked: {', '.join(SOURCE_LABELS.get(a, a) for a in case.get('focus_areas', []))}"),
+        ("F1", 8, "-" * 96),
+        ("F2", 12, "1. EXECUTIVE SUMMARY"),
+    ]
+    for wrapped in textwrap.wrap(case["summary"], width=90):
+        doc_lines.append(("F1", 10, wrapped))
+
+    doc_lines.append(("F1", 8, ""))
+    doc_lines.append(("F2", 12, "2. CORRELATED ENTITIES"))
+    doc_lines.append(("F1", 9, f"Employees: {', '.join(entities.get('employees', [])) or 'None'}"))
+    doc_lines.append(("F1", 9, f"IP Addresses: {', '.join(entities.get('ips', [])) or 'None'}"))
+    doc_lines.append(("F1", 9, f"Devices: {', '.join(entities.get('devices', [])) or 'None'}"))
+    doc_lines.append(("F1", 9, f"Confidential Sales Assets: {', '.join(entities.get('confidential_sales_assets', [])) or 'None'}"))
+    doc_lines.append(("F1", 9, f"External Domains: {', '.join(entities.get('external_domains', [])) or 'None'}"))
+
+    doc_lines.append(("F1", 8, ""))
+    doc_lines.append(("F2", 12, "3. EVIDENCE INTEGRITY (SHA-256 CHAIN OF CUSTODY)"))
+    for ev_file in custody:
+        doc_lines.append(("F3", 8, f"{ev_file['id']} | {ev_file['filename']} ({ev_file['source_type']}) | {ev_file['integrity_status']}"))
+        doc_lines.append(("F3", 8, f"  SHA-256: {ev_file['sha256']}"))
+
+    doc_lines.append(("F1", 8, ""))
+    doc_lines.append(("F2", 12, "4. CHRONOLOGICAL ATTACK / LEAK CHAIN"))
+    for link in chain:
+        target = link.get("asset_name") or link.get("external_domain") or link.get("src_ip") or "-"
+        head = f"Step #{link['step']} [{link['timestamp']}] {link['stage']}"
+        doc_lines.append(("F2", 9, head))
+        detail = f"  Action: {link['action']} | Target: {target} | Score: {link['composite_score']} ({link['severity']})"
+        doc_lines.append(("F1", 9, detail))
+        ind = "; ".join(link.get("indicators", []))
+        if ind:
+            for w in textwrap.wrap(f"  Indicators: {ind}", width=88):
+                doc_lines.append(("F1", 8, w))
+
+    # Paginate across US Letter (612 x 792 pt)
+    pages_content: list[str] = []
+    y = 748
+    commands: list[str] = []
+
+    def _flush_page() -> None:
+        nonlocal commands, y
+        page_num = len(pages_content) + 1
+        commands.append(f"BT /F1 8 Tf 50 28 Td (Sentinel Leak Investigator - Confidential Case Report | Page {page_num}) Tj ET")
+        pages_content.append("\n".join(commands))
+        commands = []
+        y = 748
+
+    for font, size, text in doc_lines:
+        step_y = size + 5
+        if y - step_y < 52:
+            _flush_page()
+        commands.append(f"BT /{font} {size} Tf 48 {y} Td ({_pdf_escape(text)}) Tj ET")
+        y -= step_y
+    if commands or not pages_content:
+        _flush_page()
+
+    # Assemble PDF objects
+    objects: list[bytes] = []
+
+    def _add_obj(body: str | bytes) -> int:
+        objects.append(body.encode("latin-1") if isinstance(body, str) else body)
+        return len(objects)
+
+    catalog_id = _add_obj("")  # placeholder 1
+    pages_id = _add_obj("")    # placeholder 2
+    f1_id = _add_obj("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    f2_id = _add_obj("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>")
+    f3_id = _add_obj("<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>")
+
+    page_ids: list[int] = []
+    for stream_text in pages_content:
+        stream_bytes = stream_text.encode("latin-1", errors="replace")
+        content_id = _add_obj(
+            f"<< /Length {len(stream_bytes)} >>\nstream\n".encode("latin-1")
+            + stream_bytes
+            + b"\nendstream"
+        )
+        page_id = _add_obj(
+            f"<< /Type /Page /Parent {pages_id} 0 R /MediaBox [0 0 612 792] "
+            f"/Resources << /Font << /F1 {f1_id} 0 R /F2 {f2_id} 0 R /F3 {f3_id} 0 R >> >> "
+            f"/Contents {content_id} 0 R >>"
+        )
+        page_ids.append(page_id)
+
+    kids_ref = " ".join(f"{pid} 0 R" for pid in page_ids)
+    objects[catalog_id - 1] = f"<< /Type /Catalog /Pages {pages_id} 0 R >>".encode("latin-1")
+    objects[pages_id - 1] = f"<< /Type /Pages /Kids [{kids_ref}] /Count {len(page_ids)} >>".encode("latin-1")
+
+    pdf_buf = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    offsets: list[int] = [0]
+    for idx, obj_bytes in enumerate(objects, start=1):
+        offsets.append(len(pdf_buf))
+        pdf_buf.extend(f"{idx} 0 obj\n".encode("latin-1"))
+        pdf_buf.extend(obj_bytes)
+        pdf_buf.extend(b"\nendobj\n")
+
+    xref_pos = len(pdf_buf)
+    pdf_buf.extend(f"xref\n0 {len(objects) + 1}\n".encode("latin-1"))
+    pdf_buf.extend(b"0000000000 65535 f \n")
+    for off in offsets[1:]:
+        pdf_buf.extend(f"{off:010d} 00000 n \n".encode("latin-1"))
+
+    pdf_buf.extend(
+        (
+            f"trailer\n<< /Size {len(objects) + 1} /Root {catalog_id} 0 R >>\n"
+            f"startxref\n{xref_pos}\n%%EOF\n"
+        ).encode("latin-1")
+    )
+    return bytes(pdf_buf)
