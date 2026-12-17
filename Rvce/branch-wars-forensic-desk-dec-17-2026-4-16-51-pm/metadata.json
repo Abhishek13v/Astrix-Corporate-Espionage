@@ -1,0 +1,6 @@
+{
+  "name": "Branch Wars Forensic Desk",
+  "description": "End-to-end digital forensic investigation platform to ingest, hash, score, and correlate corporate espionage and data leak evidence across emails, access logs, network flows, and internal activity.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
