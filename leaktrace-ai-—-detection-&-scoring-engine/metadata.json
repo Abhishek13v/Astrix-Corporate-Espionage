@@ -1,0 +1,6 @@
+{
+  "name": "LEAKTRACE AI — Detection & Scoring Engine",
+  "description": "Rule-based corporate espionage detection and risk scoring engine module for LEAKTRACE AI.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
